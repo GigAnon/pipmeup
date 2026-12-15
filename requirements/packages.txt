@@ -180,6 +180,7 @@ pypdf
 reportlab
 xlsxwriter
 python-docx
+reqif
 # Misc
 requests
 pexpect
