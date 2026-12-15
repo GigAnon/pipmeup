@@ -121,3 +121,36 @@ def test_read_build_requires(tmp_path):
 
     no_system = make("c-1.0.tar.gz", {"c-1.0/pyproject.toml": b'[tool.x]\na=1\n'})
     assert read_build_requires(no_system)[0].startswith("setuptools")
+
+
+def test_backtracking_resolves_incompatible_newest_versions():
+    # app needs lib-a and lib-b. lib-a 2.0 pins core==2.0 but lib-b needs core<2:
+    # the newest lib-a is a dead end, lib-a 1.0 (core==1.0) works.
+    index = {
+        "app": ["app-1.0-py3-none-any.whl"],
+        "liba": ["liba-2.0-py3-none-any.whl", "liba-1.0-py3-none-any.whl"],
+        "libb": ["libb-1.0-py3-none-any.whl"],
+        "core": ["core-2.0-py3-none-any.whl", "core-1.0-py3-none-any.whl"],
+    }
+    deps = {
+        "app-1.0-py3-none-any.whl": ["liba", "libb"],
+        "liba-2.0-py3-none-any.whl": ["core==2.0"],
+        "liba-1.0-py3-none-any.whl": ["core==1.0"],
+        "libb-1.0-py3-none-any.whl": ["core<2"],
+    }
+    res = Resolver(FakeClient(index, deps=deps), make_target("debian13")).resolve(
+        [Requirement("app")])
+    assert not res.problems
+    assert res.pins["liba"] == Version("1.0")
+    assert res.pins["core"] == Version("1.0")
+
+
+def test_unsolvable_conflict_is_still_reported():
+    index = {
+        "app": ["app-1.0-py3-none-any.whl"],
+        "core": ["core-1.0-py3-none-any.whl"],
+    }
+    deps = {"app-1.0-py3-none-any.whl": ["core>=2"]}
+    res = Resolver(FakeClient(index, deps=deps), make_target("debian13")).resolve(
+        [Requirement("app")])
+    assert res.problems

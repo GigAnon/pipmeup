@@ -26,6 +26,8 @@ from .targets import Target
 
 MAX_RESOLVER_STEPS = 50_000
 MAX_BUILD_DEPTH = 6
+MAX_BACKTRACK_SOLVES = 60
+MAX_BACKTRACK_DEPTH = 6
 
 
 @dataclass
@@ -43,6 +45,9 @@ class Closure:
     # Wheels chosen that need a newer glibc than the target's preferred one
     # (no older wheel exists for that version).
     newer_glibc: list[str] = field(default_factory=list)
+    # Failed selections: (distribution, merged constraint, the (name, version) pairs
+    # whose requirements contributed to it). Drives the backtracking.
+    conflicts: list[tuple[str, str, list[tuple[str, Version]]]] = field(default_factory=list)
 
 
 @dataclass
@@ -174,9 +179,13 @@ class Resolver:
             if requires_python_ok(f.requires_python, self.target.python_full_version)
         ]
 
-    def _select(self, cname: str, constraint: SpecifierSet) -> tuple[Version, RemoteFile] | None:
+    def _select(self, cname: str, constraint: SpecifierSet,
+                banned: frozenset[tuple[str, Version]] = frozenset()
+                ) -> tuple[Version, RemoteFile] | None:
         for version in self._pool(cname, constraint):
             if not constraint.contains(version, prereleases=True):
+                continue
+            if (cname, version) in banned:
                 continue
             usable = self._usable(cname, version)
             if not usable:
@@ -207,13 +216,16 @@ class Resolver:
 
     # -- one resolution pass ----------------------------------------------
 
-    def _solve(self, roots: list[Requirement]) -> Closure:
+    def _solve_once(self, roots: list[Requirement],
+                    banned: frozenset[tuple[str, Version]]) -> Closure:
         result = Closure()
+        contributors: dict[str, list[tuple[str, Version]]] = defaultdict(list)
         constraints: dict[str, SpecifierSet] = defaultdict(SpecifierSet)
         extras: dict[str, set[str]] = defaultdict(set)
 
-        queue: deque[Requirement] = deque(
-            r for r in roots if marker_ok(r.marker, self.target.marker_env, r.extras)
+        queue: deque[tuple[Requirement, tuple[str, Version] | None]] = deque(
+            (r, None) for r in roots
+            if marker_ok(r.marker, self.target.marker_env, r.extras)
         )
         steps = 0
 
@@ -223,8 +235,10 @@ class Resolver:
                 result.problems.append("resolution aborted: too many iterations")
                 break
 
-            requirement = queue.popleft()
+            requirement, parent = queue.popleft()
             cname = canonicalize_name(requirement.name)
+            if parent is not None and str(requirement.specifier) and parent not in contributors[cname]:
+                contributors[cname].append(parent)
 
             merged = constraints[cname] & requirement.specifier
             new_extras = set(requirement.extras) - extras[cname]
@@ -243,7 +257,7 @@ class Resolver:
 
             if needs_select:
                 try:
-                    selection = self._select(cname, merged)
+                    selection = self._select(cname, merged, banned)
                 except PackageNotFound:
                     result.problems.append(f"{cname}: not found on the index")
                     continue
@@ -267,6 +281,7 @@ class Resolver:
                             f"{cname}{merged}: no compatible artifact "
                             f"({self.target.identifier})"
                         )
+                        result.conflicts.append((cname, str(merged), list(contributors[cname])))
                     continue
 
                 version, artifact = selection
@@ -289,9 +304,49 @@ class Resolver:
                     result.problems.append(f"{cname}: unreadable Requires-Dist '{raw}'")
                     continue
                 if marker_ok(dependency.marker, self.target.marker_env, explore_extras):
-                    queue.append(dependency)
+                    queue.append((dependency, (cname, result.pins[cname])))
 
         return result
+
+    def _solve(self, roots: list[Requirement]) -> Closure:
+        """Greedy solve, with backtracking when constraints end up contradictory.
+
+        The greedy pass always takes the newest version, which can pull in a
+        requirement incompatible with another package's (e.g. a library pinning
+        opentelemetry-api==1.46.1 next to one wanting <1.46). pip would back off
+        to an older release; here the offending version is banned and the pass
+        is repeated (depth-first, bounded), so the mirror holds the versions pip
+        will actually need.
+        """
+        budget = [MAX_BACKTRACK_SOLVES]
+        first: list[Closure] = []
+
+        def attempt(banned: frozenset[tuple[str, Version]], depth: int) -> Closure | None:
+            if budget[0] <= 0:
+                return None
+            budget[0] -= 1
+            result = self._solve_once(roots, banned)
+            if not first:
+                first.append(result)
+            if not result.conflicts:
+                return result
+            if depth >= MAX_BACKTRACK_DEPTH:
+                return None
+            tried: set[tuple[str, Version]] = set()
+            for _cname, _merged, parents in result.conflicts[:1]:
+                # Most recently pinned requesters first: they are the likeliest
+                # to be the over-eager newest versions.
+                for parent in reversed(parents):
+                    if parent in banned or parent in tried:
+                        continue
+                    tried.add(parent)
+                    outcome = attempt(banned | {parent}, depth + 1)
+                    if outcome is not None:
+                        return outcome
+            return None
+
+        solved = attempt(frozenset(), 0)
+        return solved if solved is not None else first[0]
 
     # -- build environments -------------------------------------------------
 

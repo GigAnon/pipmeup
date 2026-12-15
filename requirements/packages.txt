@@ -189,6 +189,9 @@ protobuf
 # Browser automation and PDF
 playwright               # driver only: browsers are NOT on PyPI (see README)
 pymupdf
+# AI agents
+pydantic-ai
+pydantic-ai-slim
 
 # --- Disabled in the original script ---
 # imgui[full]   # abandoned project (replaced by imgui-bundle)
